@@ -494,7 +494,14 @@ def merge_pages_pdf(pdf, pages):
 
 def to_pwg(single_pdf, dpi):
     fd, out = tempfile.mkstemp(suffix=".pwg"); os.close(fd)
+    # Firmware trap #8: many printers (e.g. Epson ET-2850) advertise
+    # pwg-raster-document-type-supported=[sgray_8, srgb_8] only, but gs's
+    # pwgraster device defaults to 1-bit Black raster -> everything prints
+    # in black ink regardless of print-color-mode. Force srgb_8 (ColorSpace
+    # 19 = CUPS_CSPACE_SRGB, 8 bits/color); gs >=10 with libcups >=2.4
+    # honors these cups device params and emits spec-conformant 5102.4.
     _gs(["gs", "-q", "-dBATCH", "-dNOPAUSE", "-dSAFER", "-sDEVICE=pwgraster",
+         "-dcupsColorSpace=19", "-dcupsBitsPerColor=8",
          "-r%d" % dpi, "-sOutputFile=" + out, single_pdf])
     with open(out, "rb") as f:
         magic = f.read(11)

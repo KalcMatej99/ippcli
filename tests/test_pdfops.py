@@ -11,7 +11,7 @@ import shutil
 import pytest
 
 import ippcli
-from ippcli import _gs, _pdf_pages, merge_pages_pdf, split_page_pdf
+from ippcli import _gs, _pdf_pages, merge_pages_pdf, split_page_pdf, to_pwg
 
 GS_HEADER = ["gs", "-q", "-dBATCH", "-dNOPAUSE", "-dSAFER", "-sDEVICE=pdfwrite"]
 
@@ -65,3 +65,51 @@ def test_split_merge_roundtrip_keeps_page_count(tmp_path):
     finally:
         for p in (p1, p2):
             os.unlink(p)
+
+
+# ---------- to_pwg srgb_8 pin (firmware trap #8) ----------
+
+def test_to_pwg_forces_srgb8_cups_colorspace(monkeypatch):
+    # Epson ET-2850 (and other sgray_8/srgb_8-only firmwares) print gs's
+    # default 1-bit Black pwg-raster entirely in black ink; to_pwg must
+    # pass -dcupsColorSpace=19 (sRGB) -dcupsBitsPerColor=8.
+    calls = []
+
+    def fake_gs(cmd):
+        calls.append(list(cmd))
+        out = next(a for a in cmd if a.startswith("-sOutputFile="))[len("-sOutputFile="):]
+        with open(out, "wb") as f:
+            f.write(b"RaS2PwgRaster")
+
+    monkeypatch.setattr(ippcli, "_gs", fake_gs)
+    pwg = to_pwg("doc.pdf", 300)
+    try:
+        assert len(calls) == 1
+        cmd = calls[0]
+        assert cmd[:6] == ["gs", "-q", "-dBATCH", "-dNOPAUSE", "-dSAFER",
+                           "-sDEVICE=pwgraster"]
+        assert "-dcupsColorSpace=19" in cmd and "-dcupsBitsPerColor=8" in cmd
+        assert "-r300" in cmd and cmd[-1] == "doc.pdf"
+    finally:
+        os.unlink(pwg)
+
+
+@pytest.mark.skipif(not shutil.which("gs"), reason="ghostscript not installed")
+def test_to_pwg_real_output_is_srgb8(tmp_path):
+    # real gs: header must carry ColorSpace=19 (srgb), BitsPerPixel=24,
+    # NumColors=3 — the exact fields the ET-2850 rejects as Black raster.
+    ps = tmp_path / "c.ps"
+    ps.write_text("%!PS\n1 0 0 setrgbcolor 72 72 300 300 rectfill showpage\n")
+    doc = tmp_path / "c.pdf"
+    _gs(GS_HEADER + ["-sOutputFile=" + str(doc), str(ps)])
+    pwg = to_pwg(str(doc), 300)
+    try:
+        import struct
+        d = open(pwg, "rb").read()
+        assert d[:4] == b"RaS2"
+        h = d[4:1800]
+        assert struct.unpack_from(">i", h, 400)[0] == 19   # ColorSpace srgb
+        assert struct.unpack_from(">i", h, 388)[0] == 24   # BitsPerPixel
+        assert struct.unpack_from(">i", h, 420)[0] == 3    # NumColors
+    finally:
+        os.unlink(pwg)
