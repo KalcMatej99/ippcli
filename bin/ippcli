@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
-"""Thin shim: run src/ippcli.py without installing the package."""
+"""Thin shim: run src/ippcli.py without installing the package.
+
+Works from the repo layout (bin/ next to src/) and as an installed copy
+(copies made from inside the repo keep a src/ two directories up).
+"""
 import os, sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "src"))
+_here = os.path.dirname(os.path.realpath(__file__))
+for _cand in (os.path.join(_here, "src"), os.path.join(_here, os.pardir, "src")):
+    if os.path.isfile(os.path.join(_cand, "ippcli.py")):
+        sys.path.insert(0, _cand)
+        break
 from ippcli import main
 main()
