@@ -5,9 +5,19 @@ Works with any IPP/IPPS printer reachable over the network. Speaks IPP
 (binary over HTTP POST, TLS optional) directly — no CUPS needed.
 
 Examples:
+  ippcli epson status                # with a [printers.epson] alias configured
   ippcli --host 192.168.68.64 status
   ippcli --via kalc-opicina --host 192.168.68.64 print doc.pdf --pages 1-3
   ippcli --uri ipps://printer.local:631/ipp/print print a.pdf b.pwg
+
+Printer aliases (~/.config/ippcli.toml, or --config PATH / $IPPCLI_CONFIG):
+  default = "epson"
+  [printers.epson]
+  uri = "ipps://192.168.68.64:631/ipp/print"
+  via = "kalc-opicina"        # optional: opens the SSH tunnel automatically
+  dpi = 300                   # optional print defaults (flags still win)
+  format = "image/pwg-raster" # optional
+Manage them with `ippcli printers` (list) and `ippcli add NAME --uri ...`.
 
 Printer reachability:
   --host/--port/--path   build the URI from parts (default path /ipp/print;
@@ -23,6 +33,9 @@ Commands:
                          .pwg/.jpg/.jpeg are sent as-is. Pages are sent one
                          job at a time (small printers choke on parallel
                          bursts) and each is waited on unless --no-wait.
+  printers               list configured aliases (config only, no network)
+  add NAME --uri URI     append a printer alias to the config file
+  discover               (planned) find printers via mDNS
   --pages SPEC           per file, e.g. 1,3,5-8 (default: all)
 
 Quirks handled (learned from an Epson ET-2850): explicit IPP begin-group tag,
@@ -31,7 +44,7 @@ multi-page jobs avoided, and Ghostscript's PWG-raster header bug for
 page>1 inputs (every page is split to a single-page PDF before rastering).
 """
 import argparse, atexit, os, socket, ssl, struct, subprocess, sys, tempfile, time
-import urllib.parse
+import tomllib, urllib.parse
 
 T_INT, T_ENUM, T_BOOL = 0x21, 0x23, 0x22
 T_NAME, T_KEYWORD, T_URI, T_TEXT = 0x42, 0x44, 0x45, 0x41
@@ -40,6 +53,152 @@ OP_PRINT, OP_JOB_ATTRS, OP_PRN_ATTRS = 0x0002, 0x0009, 0x000B
 STATE = {3: "idle", 4: "processing", 5: "processing", 6: "stopped"}
 JSTATE = {3: "pending", 4: "pending-held", 5: "processing", 6: "processing-stopped",
           7: "canceled", 8: "aborted", 9: "completed"}
+
+CMDS = ("status", "print", "printers", "add", "discover")
+_VALUE_FLAGS = ("--uri", "--host", "--port", "--path", "--via", "--config", "--printer")
+
+
+# ---------- printer alias config (~/.config/ippcli.toml, tomllib) ----------
+
+def default_config_path():
+    """$XDG_CONFIG_HOME/ippcli.toml, else ~/.config/ippcli.toml."""
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "ippcli.toml")
+
+
+def config_path(cli_path=None):
+    """Effective config path: --config flag > $IPPCLI_CONFIG > XDG default."""
+    return cli_path or os.environ.get("IPPCLI_CONFIG") or default_config_path()
+
+
+def load_config(path):
+    """Parse the TOML config; {} when the file does not exist.
+
+    Malformed TOML or unreadable file -> clean error naming the path.
+    """
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except FileNotFoundError:
+        return {}
+    except tomllib.TOMLDecodeError as e:
+        sys.exit("invalid config %s: %s" % (path, e))
+    except OSError as e:
+        sys.exit("cannot read config %s: %s" % (path, e))
+
+
+def config_printers(cfg):
+    p = (cfg or {}).get("printers")
+    return p if isinstance(p, dict) else {}
+
+
+def _patch_uri(uri, port=None, path=None):
+    """Override port/path of an alias URI (no userinfo, no IPv6 brackets)."""
+    if not uri or not (port or path):
+        return uri
+    u = urllib.parse.urlsplit(uri)
+    port = port or u.port or (443 if u.scheme == "ipps" else 631)
+    u = u._replace(netloc="%s:%d" % (u.hostname or "", port),
+                   path=path or u.path or "/ipp/print")
+    return u.geturl()
+
+
+class Target:
+    """Resolved per-invocation printer: connection (uri, via) + job defaults."""
+
+    def __init__(self, uri=None, via=None, dpi=None, format=None):
+        self.uri, self.via, self.dpi, self.format = uri, via, dpi, format
+
+
+def resolve_target(args, config):
+    """Resolve the printer target for one invocation. Pure: no files, no net.
+
+    Precedence: explicit CLI flag > alias entry > top-level config default
+    (for dpi/format). Printer selection: args.printer (--printer flag or a
+    bare leading positional), else the config's top-level `default` when no
+    --host/--uri was given, else plain v1 flag behavior.
+    """
+    printers = config_printers(config)
+    name = getattr(args, "printer", None)
+    if name is None and not (args.host or args.uri):
+        name = config.get("default")
+    entry = {}
+    if name is not None:
+        if name not in printers:
+            if printers:
+                sys.exit("unknown printer '%s' (known: %s)"
+                         % (name, ", ".join(sorted(printers))))
+            sys.exit("unknown printer '%s' (no printers configured; "
+                     "use --host/--uri or `ippcli add`)" % name)
+        e = printers[name]
+        entry = e if isinstance(e, dict) else {}
+    uri = args.uri
+    if not uri and args.host:
+        scheme = "ipp" if args.plain else "ipps"
+        uri = "%s://%s:%d%s" % (scheme, args.host, args.port, args.path)
+    if not uri:
+        uri = _patch_uri(entry.get("uri"), entry.get("port"), entry.get("path"))
+    if not uri:
+        sys.exit("give --host or --uri" if not name else
+                 "printer '%s' has no uri (give --host/--uri or set uri in config)" % name)
+    return Target(uri,
+                  args.via or entry.get("via"),
+                  getattr(args, "dpi", None) or entry.get("dpi")
+                      or config.get("dpi") or 300,
+                  getattr(args, "format", None) or entry.get("format")
+                      or config.get("format"))
+
+
+def scan_root(argv):
+    """Pre-argparse scan: root-level flag values and index of the first
+    positional token. Values of _VALUE_FLAGS are consumed with their flag.
+    ippcli has no short flags; stops at the first bare token or `--`."""
+    flags, i = {}, 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            break
+        if tok.startswith("--"):
+            name, eq, val = tok.partition("=")
+            if not eq and name in _VALUE_FLAGS:
+                if i + 1 < len(argv):
+                    val = argv[i + 1]
+                i += 2
+            else:
+                i += 1
+            flags.setdefault(name, val)
+            continue
+        if tok.startswith("-") and tok != "-":
+            i += 1
+            continue
+        break
+    return flags, (i if i < len(argv) else None)
+
+
+def pull_printer(argv, known):
+    """Split a bare leading printer alias out of argv (before argparse).
+
+    The first bare (non-flag, non-flag-value) token is taken as a printer
+    name when it is not a command word and it is either a known alias or no
+    --host/--uri is given — so v1 usage (`--host X status`,
+    `--via h --host X print f.pdf`) and command words like `print` are
+    never eaten. Returns (name|None, remaining_argv)."""
+    flags, idx = scan_root(argv)
+    if idx is None:
+        return None, argv
+    tok = argv[idx]
+    if tok in CMDS:
+        return None, argv
+    if tok in known or not ({"--host", "--uri"} & set(flags)):
+        return tok, argv[:idx] + argv[idx + 1:]
+    return None, argv
+
+
+def _toml_key(name):
+    if name and all(c.isascii() and (c.isalnum() or c in "_-") for c in name):
+        return name
+    return '"%s"' % name.replace("\\", "\\\\").replace('"', '\\"')
+
 
 _seq = [0]
 
@@ -220,21 +379,15 @@ class Printer:
         return None, (last or {}).get("job-state-reasons", ["timeout"])
 
 
-def open_printer(args):
-    if args.uri:
-        uri = args.uri
-    else:
-        if not args.host:
-            sys.exit("give --host or --uri")
-        scheme = "ipp" if args.plain else "ipps"
-        uri = "%s://%s:%d%s" % (scheme, args.host, args.port, args.path)
+def open_printer(target):
+    uri, via = target.uri, target.via
     tunnel = None
-    if args.via:
+    if via:
         u = urllib.parse.urlparse(uri)
         phost, pport = u.hostname, u.port or 631
         local = socket.socket(); local.bind(("127.0.0.1", 0)); lport = local.getsockname()[1]; local.close()
         p = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
-                              "-N", "-L", "127.0.0.1:%d:%s:%d" % (lport, phost, pport), args.via],
+                              "-N", "-L", "127.0.0.1:%d:%s:%d" % (lport, phost, pport), via],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         atexit.register(p.terminate)
         for _ in range(25):
@@ -244,7 +397,7 @@ def open_printer(args):
             except OSError:
                 time.sleep(0.2)
         else:
-            p.terminate(); sys.exit("ssh tunnel to printer failed to open via %s" % args.via)
+            p.terminate(); sys.exit("ssh tunnel to printer failed to open via %s" % via)
         tunnel = lport
     return Printer(uri, tunnel)
 
@@ -384,6 +537,57 @@ def cmd_print(prn, args):
     sys.exit(1 if fails else 0)
 
 
+def cmd_printers(cfg, cfg_path):
+    """List configured printers. Config only — never touches the network."""
+    printers = config_printers(cfg)
+    default = cfg.get("default")
+    print("config:         ", cfg_path,
+          "" if os.path.exists(cfg_path) else "(missing)")
+    if not printers:
+        print("no printers configured — add one: "
+              "ippcli add NAME --uri ipps://host:631/ipp/print")
+        return
+    for name in sorted(printers):
+        e = printers[name]
+        e = e if isinstance(e, dict) else {}
+        line = "%-14s %s" % (name, e.get("uri", "(no uri)"))
+        if e.get("via"):
+            line += "  via %s" % e["via"]
+        if name == default:
+            line += "  (default)"
+        print(line)
+
+
+def cmd_add(args, cfg, cfg_path):
+    """Append a [printers.NAME] section as canonical TOML text.
+
+    Creates file and parent dirs; never rewrites existing content;
+    duplicate name is a clean error."""
+    if args.name in config_printers(cfg):
+        sys.exit("printer '%s' is already configured in %s" % (args.name, cfg_path))
+    lines = ["[printers.%s]" % _toml_key(args.name)]
+    for key in ("uri", "via", "port", "path", "dpi", "format"):
+        v = getattr(args, key)
+        if v is None:
+            continue
+        lines.append("%s = %d" % (key, v) if key in ("port", "dpi")
+                     else '%s = "%s"' % (key, v))
+    text = "\n".join(lines) + "\n"
+    parent = os.path.dirname(cfg_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    existing = ""
+    if os.path.exists(cfg_path):
+        with open(cfg_path, encoding="utf-8") as f:
+            existing = f.read()
+    if existing:
+        pad = "" if existing.endswith("\n") else "\n"
+        text = pad + "\n" + text
+    with open(cfg_path, "a", encoding="utf-8") as f:
+        f.write(text)
+    print("added printer '%s' to %s" % (args.name, cfg_path))
+
+
 def _pdf_pages(path):
     try:
         out = subprocess.run(["pdfinfo", path], capture_output=True, text=True).stdout
@@ -402,23 +606,68 @@ def _pdf_pages(path):
 
 
 def main():
+    argv = sys.argv[1:]
+    # config is needed before argparse to decide whether the first bare
+    # token is a printer alias (malformed TOML errors here, with its path).
+    pre, _ = scan_root(argv)
+    pre_cfg = load_config(config_path(pre.get("--config")))
+    printer, argv = pull_printer(argv, set(config_printers(pre_cfg)))
+
     ap = argparse.ArgumentParser(prog="ippcli", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--uri"); ap.add_argument("--host"); ap.add_argument("--port", type=int, default=631)
     ap.add_argument("--path", default="/ipp/print")
     ap.add_argument("--plain", action="store_true", help="ipp:// without TLS")
     ap.add_argument("--via", metavar="user@sshhost", help="reach the printer through an SSH tunnel")
+    ap.add_argument("--printer", metavar="NAME",
+                    help="configured printer alias (or pass it bare: ippcli epson status)")
+    ap.add_argument("--config", metavar="PATH",
+                    help="printer alias config (default $XDG_CONFIG_HOME/ippcli.toml, "
+                         "or $IPPCLI_CONFIG)")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("status")
-    p = sub.add_parser("print")
+
+    def sp(cmd):
+        q = sub.add_parser(cmd)
+        q.add_argument("--config", metavar="PATH", help=argparse.SUPPRESS)
+        return q
+
+    sp("status")
+    p = sp("print")
     p.add_argument("files", nargs="+")
     p.add_argument("--pages")
     p.add_argument("--format", help="force document-format (e.g. application/pdf, image/pwg-raster)")
-    p.add_argument("--dpi", type=int, default=300)
+    p.add_argument("--dpi", type=int, default=None, help="raster dpi (default: alias/config, else 300)")
     p.add_argument("--no-wait", action="store_true")
     p.add_argument("--job-timeout", type=int, default=180)
-    args = ap.parse_args()
-    prn = open_printer(args)
+    sp("printers")
+    a = sp("add")
+    a.add_argument("name")
+    a.add_argument("--uri", required=True)
+    a.add_argument("--via")
+    a.add_argument("--port", type=int)
+    a.add_argument("--path")
+    a.add_argument("--dpi", type=int)
+    a.add_argument("--format")
+    sp("discover")
+    args = ap.parse_args(argv)
+
+    if not getattr(args, "printer", None):
+        args.printer = printer
+    cfg_path = config_path(args.config or pre.get("--config"))
+    cfg = load_config(cfg_path)
+
+    if args.cmd == "printers":
+        cmd_printers(cfg, cfg_path)
+        return
+    if args.cmd == "add":
+        cmd_add(args, cfg, cfg_path)
+        return
+    if args.cmd == "discover":
+        sys.exit("discover (mDNS) is not implemented yet")
+
+    target = resolve_target(args, cfg)
+    args.dpi, args.format = target.dpi, target.format
+    prn = open_printer(target)
     if args.cmd == "status":
         cmd_status(prn, args)
     else:
