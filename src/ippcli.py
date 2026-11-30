@@ -69,6 +69,11 @@ _VALUE_FLAGS = ("--uri", "--host", "--port", "--path", "--via", "--config", "--p
 
 # print job options (P3): flag/config vocabularies -> IPP attribute values
 SIDES = ("simplex", "two-sided-long-edge", "two-sided-short-edge")
+# CLI word -> IPP sides keyword. 'simplex' is CUPS vocabulary; IPP says
+# 'one-sided', and firmwares advertise the IPP word (ET-2850 probe:
+# sides-supported = one-sided, two-sided-short-edge, two-sided-long-edge),
+# so sending the raw CLI word would gate out a legal request.
+SIDES_WIRE = {"simplex": "one-sided"}
 COLOR_MODES = ("color", "gray", "mono")
 # internal vocab -> IPP print-color-mode value sent on the wire. 'gray' is
 # NOT an IPP value (ET-2850 probe: supported = color, monochrome,
@@ -511,6 +516,52 @@ def to_pwg(single_pdf, dpi):
     return out
 
 
+PWG_PAGE_HDR = 1796  # PWG 5102.4 Table 1 page-header size
+_DUPLEX_LONG, _DUPLEX_SHORT = 1, 0
+
+
+def pwg_mark_duplex(data, long_edge=True):
+    """Firmware trap #11: raster-only firmwares (Epson ET-2850 confirmed:
+    job 3 carried sides=two-sided-long-edge, answered successful-ok, printed
+    two simplex sheets) IGNORE the IPP `sides` attribute for raster jobs and
+    key duplex off the per-page raster header — gs always writes
+    Duplex=0/LeadingEdge=0 there. PWG 5102.4 Table 1: Duplex int32 BE at
+    header offset 272, LeadingEdge at 308 (0=ShortEdgeFirst, 1=LongEdgeFirst).
+    Patch every page header; locate via the "PwgRaster\\0" CString at offset 0
+    of each header (first sits right after the 4-byte RaS2 sync) validated by
+    sane Width/Height/BitsPerPixel/ColorOrder before touching anything.
+    Returns (patched bytes, pages_patched)."""
+    out = bytearray(data)
+    pos, n = 0, 0
+    while True:
+        h = out.find(b"PwgRaster\x00", pos)
+        if h < 0 or h + PWG_PAGE_HDR > len(out):
+            break
+        w, hgt = struct.unpack_from(">ii", out, h + 372)   # Width, Height
+        bpp, = struct.unpack_from(">i", out, h + 388)      # BitsPerPixel
+        co, = struct.unpack_from(">i", out, h + 396)       # ColorOrder
+        if 0 < w < 100000 and 0 < hgt < 100000 and bpp in (1, 8, 24, 32) and co == 0:
+            struct.pack_into(">i", out, h + 272, 1)  # Duplex
+            struct.pack_into(">i", out, h + 308,
+                             _DUPLEX_LONG if long_edge else _DUPLEX_SHORT)
+            n += 1
+            pos = h + PWG_PAGE_HDR
+        else:
+            pos = h + 1  # false hit inside compressed rows; keep scanning
+    return bytes(out), n
+
+
+def raster_for_send(data, sides):
+    """Raster bytes as they must go on the wire for `sides`: two-sided
+    requests additionally get the trap-#11 header patch. Returns
+    (bytes, pages_patched); non-duplex sides is a passthrough."""
+    if sides == "two-sided-long-edge":
+        return pwg_mark_duplex(data, True)
+    if sides == "two-sided-short-edge":
+        return pwg_mark_duplex(data, False)
+    return data, 0
+
+
 def to_jpeg(single_pdf, dpi):
     fd, out = tempfile.mkstemp(suffix=".jpg"); os.close(fd)
     _gs(["gs", "-q", "-dBATCH", "-dNOPAUSE", "-dSAFER", "-sDEVICE=jpeg",
@@ -598,12 +649,13 @@ def build_job_options(args_or_opts, caps):
 
     sides = _opt(args_or_opts, "sides")
     if sides:
+        wire = SIDES_WIRE.get(sides, sides)
         sup = caps.get("sides-supported")
-        if sup is not None and sides not in sup:
+        if sup is not None and wire not in sup:
             errs.append("sides: %s not supported by this printer "
-                        "(supported: %s)" % (sides, _fmt_caps(sup)))
+                        "(supported: %s)" % (wire, _fmt_caps(sup)))
         else:
-            out.append(_attr(T_KEYWORD, "sides", sides))
+            out.append(_attr(T_KEYWORD, "sides", wire))
 
     color = _opt(args_or_opts, "color")
     if color:
@@ -711,7 +763,8 @@ def cmd_print(prn, args):
     for path in args.files:
         ext = os.path.splitext(path)[1].lower()
         if ext in (".pwg"):
-            jobs.append((open(path, "rb").read(), fmt if fmt == "image/pwg-raster" else "image/pwg-raster",
+            data, _ = raster_for_send(open(path, "rb").read(), args.sides)
+            jobs.append((data, fmt if fmt == "image/pwg-raster" else "image/pwg-raster",
                          os.path.basename(path)))
             continue
         if ext in (".jpg", ".jpeg"):
@@ -728,7 +781,8 @@ def cmd_print(prn, args):
                 jobs.append((open(mp, "rb").read(), fmt, name))
             else:
                 wp = to_pwg(mp, args.dpi); tmps.append(wp)  # one pwgraster run on page 1 -> magic present
-                jobs.append((open(wp, "rb").read(), fmt, name))
+                data, _ = raster_for_send(open(wp, "rb").read(), args.sides)
+                jobs.append((data, fmt, name))
             continue
         for p in sel:
             sp = split_page_pdf(path, p); tmps.append(sp)
@@ -739,7 +793,8 @@ def cmd_print(prn, args):
                 jobs.append((open(jp, "rb").read(), fmt, "%s p%d" % (os.path.basename(path), p)))
             else:
                 wp = to_pwg(sp, args.dpi); tmps.append(wp)
-                jobs.append((open(wp, "rb").read(), fmt, "%s p%d" % (os.path.basename(path), p)))
+                data, _ = raster_for_send(open(wp, "rb").read(), args.sides)
+                jobs.append((data, fmt, "%s p%d" % (os.path.basename(path), p)))
     fails = 0
     for data, dfmt, name in jobs:
         jid, err = prn.send(data, dfmt, name, extra=extra)

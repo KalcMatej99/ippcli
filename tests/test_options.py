@@ -40,6 +40,16 @@ def test_sides_keyword_bytes():
     assert out[0] == expect(0x44, "sides", b"two-sided-short-edge")
 
 
+def test_sides_simplex_maps_to_one_sided_wire():
+    # CLI/CUPS word 'simplex' must go out as IPP 'one-sided': firmwares
+    # advertise one-sided and would gate the raw word out (ET-2850 caps).
+    caps = {"sides-supported": ["one-sided", "two-sided-short-edge",
+                                "two-sided-long-edge"]}
+    out, errs = build_job_options({"sides": "simplex"}, caps)
+    assert errs == [] and len(out) == 1
+    assert out[0] == expect(0x44, "sides", b"one-sided")
+
+
 @pytest.mark.parametrize("name,val", [("draft", 3), ("normal", 4), ("high", 5)])
 def test_quality_enum_bytes(name, val):
     out, errs = build_job_options({"quality": name}, {})
