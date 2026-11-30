@@ -36,7 +36,8 @@ Commands:
                          bursts) and each is waited on unless --no-wait.
   printers               list configured aliases (config only, no network)
   add NAME --uri URI     append a printer alias to the config file
-  discover               (planned) find printers via mDNS
+  discover               find IPP/IPPS printers on the LAN via raw mDNS
+                         multicast (stdlib only; --timeout SECS, default 2)
   --pages SPEC           per file, e.g. 1,3,5-8 (default: all)
   job options            --sides/--color/--gray/--quality/--number-up/--copies
                          are sent as IPP attributes (sides, print-color-mode,
@@ -50,6 +51,8 @@ page>1 inputs (every page is split to a single-page PDF before rastering).
 """
 import argparse, atexit, os, socket, ssl, struct, subprocess, sys, tempfile, time
 import tomllib, urllib.parse
+
+import mdns
 
 T_INT, T_ENUM, T_BOOL = 0x21, 0x23, 0x22
 T_NAME, T_KEYWORD, T_URI, T_TEXT = 0x42, 0x44, 0x45, 0x41
@@ -746,6 +749,31 @@ def cmd_add(args, cfg, cfg_path):
     print("added printer '%s' to %s" % (args.name, cfg_path))
 
 
+def _short_instance(name):
+    """'EPSON ET-2850._ipps._tcp.local.' -> 'EPSON ET-2850'."""
+    low = name.lower()
+    for suffix in ("._ipps._tcp.local.", "._ipp._tcp.local."):
+        if low.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
+def cmd_discover(args):
+    """Browse mDNS for IPP/IPPS printers and print one line per printer:
+    NAME  ipp(s)://host:port/path  (via ipp|ipps). Exit 1 when nothing
+    answers — normally a router with client-to-client isolation on."""
+    printers = mdns.browse(timeout=args.timeout)
+    if not printers:
+        sys.exit("no printers found — mDNS may be blocked between you and "
+                 "the LAN; try ippcli --via <host> status")
+    for name, host, port, tls, path in printers:
+        scheme = "ipps" if tls else "ipp"
+        if ":" in host:                      # IPv6 literal needs brackets
+            host = "[%s]" % host
+        print("%-32s  %s://%s:%d%s  (via %s)"
+              % (_short_instance(name), scheme, host, port, path, scheme))
+
+
 def _pdf_pages(path):
     try:
         out = subprocess.run(["pdfinfo", path], capture_output=True, text=True).stdout
@@ -824,7 +852,9 @@ def build_parser():
     a.add_argument("--path")
     a.add_argument("--dpi", type=int)
     a.add_argument("--format")
-    sp("discover")
+    d = sp("discover")
+    d.add_argument("--timeout", type=float, metavar="SECS", default=2.0,
+                   help="seconds to listen for mDNS answers (default 2)")
     return ap
 
 
@@ -850,7 +880,8 @@ def main():
         cmd_add(args, cfg, cfg_path)
         return
     if args.cmd == "discover":
-        sys.exit("discover (mDNS) is not implemented yet")
+        cmd_discover(args)
+        return
 
     target = resolve_target(args, cfg)
     args.dpi, args.format = target.dpi, target.format
