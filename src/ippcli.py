@@ -46,8 +46,10 @@ Commands:
 
 Quirks handled (learned from an Epson ET-2850): explicit IPP begin-group tag,
 document-format as mimeMediaType tag 0x49, status codes < 0x0100 are success,
-multi-page jobs avoided, and Ghostscript's PWG-raster header bug for
-page>1 inputs (every page is split to a single-page PDF before rastering).
+multi-page jobs avoided unless the options need one (two-sided sides or
+--number-up > 1 bundle the selected pages into ONE merged job), and
+Ghostscript's PWG-raster header bug for page>1 inputs (every page is split
+to a single-page PDF before rastering).
 """
 import argparse, atexit, os, socket, ssl, struct, subprocess, sys, tempfile, time
 import tomllib, urllib.parse
@@ -68,6 +70,12 @@ _VALUE_FLAGS = ("--uri", "--host", "--port", "--path", "--via", "--config", "--p
 # print job options (P3): flag/config vocabularies -> IPP attribute values
 SIDES = ("simplex", "two-sided-long-edge", "two-sided-short-edge")
 COLOR_MODES = ("color", "gray", "mono")
+# internal vocab -> IPP print-color-mode value sent on the wire. 'gray' is
+# NOT an IPP value (ET-2850 probe: supported = color, monochrome,
+# auto-monochrome, process-monochrome, auto), so --gray maps to
+# process-monochrome (printer-side forced gray conversion) and config
+# color="mono" maps to monochrome.
+COLOR_MODE = {"color": "color", "gray": "process-monochrome", "mono": "monochrome"}
 QUALITY = {"draft": 3, "normal": 4, "high": 5}   # print-quality enum values
 
 
@@ -465,6 +473,25 @@ def split_page_pdf(pdf, page):
     return out
 
 
+def merge_pages_pdf(pdf, pages):
+    """Selected pages of `pdf` as ONE file: split_page_pdf each (clean
+    page-1 contexts), then a single gs pdfwrite invocation concatenates
+    them (pdfwrite is immune to the pwgraster FirstPage header bug).
+    Intermediate single-page files are removed; returns a temp path."""
+    singles = [split_page_pdf(pdf, p) for p in pages]
+    fd, out = tempfile.mkstemp(suffix=".pdf"); os.close(fd)
+    try:
+        _gs(["gs", "-q", "-dBATCH", "-dNOPAUSE", "-dSAFER", "-sDEVICE=pdfwrite",
+             "-sOutputFile=" + out] + singles)
+    finally:
+        for s in singles:
+            try:
+                os.unlink(s)
+            except OSError:
+                pass
+    return out
+
+
 def to_pwg(single_pdf, dpi):
     fd, out = tempfile.mkstemp(suffix=".pwg"); os.close(fd)
     _gs(["gs", "-q", "-dBATCH", "-dNOPAUSE", "-dSAFER", "-sDEVICE=pwgraster",
@@ -549,7 +576,9 @@ def build_job_options(args_or_opts, caps):
     from Get-Printer-Attributes. Returns (list of attribute bytes for
     Print-Job's extra=, list of error strings) — on any error the bytes
     list holds only attributes that passed, and callers must refuse the
-    job rather than half-apply options.
+    job rather than half-apply options. Color goes out as the IPP value
+    from COLOR_MODE (--gray -> process-monochrome, mono -> monochrome),
+    and capability gating checks that mapped value, not the flag word.
 
     Gating rule: a *supported capability attribute that is ABSENT from the
     response allows the option — small firmwares omit optional capability
@@ -574,12 +603,15 @@ def build_job_options(args_or_opts, caps):
         if color not in COLOR_MODES:
             errs.append("color mode '%s' unknown (use color|gray|mono)" % color)
         else:
+            # send the mapped IPP value (gray -> process-monochrome: 'gray'
+            # is not an IPP print-color-mode value and would gate itself out)
+            mode = COLOR_MODE[color]
             sup = caps.get("print-color-mode-supported")
-            if sup is not None and color not in sup:
+            if sup is not None and mode not in sup:
                 errs.append("print-color-mode: %s not supported by this printer "
-                            "(supported: %s)" % (color, _fmt_caps(sup)))
+                            "(supported: %s)" % (mode, _fmt_caps(sup)))
             else:
-                out.append(_attr(T_KEYWORD, "print-color-mode", color))
+                out.append(_attr(T_KEYWORD, "print-color-mode", mode))
 
     quality = _opt(args_or_opts, "quality")
     if quality:
@@ -609,6 +641,19 @@ def build_job_options(args_or_opts, caps):
         out.append(_attr(T_INT, "copies", int(copies)))
 
     return out, errs
+
+
+def needs_multi_page_job(opts):
+    """True when the options only make sense if every selected page rides
+    ONE job: duplex sides (per-page jobs would duplex single sheets) or
+    number-up > 1 (else each sheet holds one page scaled N ways). Simplex
+    with number-up 1 keeps the default per-page path. Pure; dict or
+    namespace (via _opt)."""
+    sides = _opt(opts, "sides")
+    if sides in ("two-sided-long-edge", "two-sided-short-edge"):
+        return True
+    nup = _opt(opts, "number_up")
+    return nup is not None and int(nup) > 1
 
 
 def cmd_status(prn, args):
@@ -652,6 +697,10 @@ def cmd_print(prn, args):
         sys.exit("printer supports no format ippcli can produce: %s" % a.get("document-format-supported"))
     print("document-format:  ", fmt, file=sys.stderr)
     jobs, tmps = [], []
+    # duplex/number-up options are meaningless across separate single-page
+    # jobs: bundle the selected pages of each file into one merged job
+    # (jpeg has no multi-page form, so it stays per-page).
+    bundle = needs_multi_page_job(opts) and fmt != "image/jpeg"
     for path in args.files:
         ext = os.path.splitext(path)[1].lower()
         if ext in (".pwg"):
@@ -661,8 +710,20 @@ def cmd_print(prn, args):
         if ext in (".jpg", ".jpeg"):
             jobs.append((open(path, "rb").read(), "image/jpeg", os.path.basename(path)))
             continue
-        n = _pdf_pages(path)
-        for p in pages_from_spec(args.pages, n):
+        sel = pages_from_spec(args.pages, _pdf_pages(path))
+        if bundle and sel:
+            mp = merge_pages_pdf(path, sel); tmps.append(mp)
+            if sel[0] == sel[-1]:
+                name = "%s p%d" % (os.path.basename(path), sel[0])
+            else:
+                name = "%s p%d-%d" % (os.path.basename(path), sel[0], sel[-1])
+            if fmt == "application/pdf":
+                jobs.append((open(mp, "rb").read(), fmt, name))
+            else:
+                wp = to_pwg(mp, args.dpi); tmps.append(wp)  # one pwgraster run on page 1 -> magic present
+                jobs.append((open(wp, "rb").read(), fmt, name))
+            continue
+        for p in sel:
             sp = split_page_pdf(path, p); tmps.append(sp)
             if fmt == "application/pdf":
                 jobs.append((open(sp, "rb").read(), fmt, "%s p%d" % (os.path.basename(path), p)))
@@ -834,7 +895,7 @@ def build_parser():
     cg.add_argument("--color", action="store_true",
                     help="force color output (print-color-mode=color)")
     cg.add_argument("--gray", action="store_true",
-                    help="force grayscale output (print-color-mode=gray)")
+                    help="force grayscale output (print-color-mode=process-monochrome)")
     p.add_argument("--quality", choices=("draft", "normal", "high"),
                    help="print-quality preset")
     p.add_argument("--number-up", type=_pos_int, metavar="N",

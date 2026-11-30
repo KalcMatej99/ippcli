@@ -1,6 +1,7 @@
 """P3 print-options tests: flag -> IPP attribute mapping, capability
-gating, alias-default precedence, argparse rules, and the trap-4 pin
-(Print-Job codes < 0x0100 are success; success may carry no job-id).
+gating, alias-default precedence, argparse rules, the trap-4 pin
+(Print-Job codes < 0x0100 are success; success may carry no job-id), and
+the P3b multi-page bundling decision.
 
 All offline: no network, no ghostscript, no real config files.
 """
@@ -10,7 +11,7 @@ import struct
 import pytest
 
 from ippcli import (OP_PRINT, Printer, build_job_options, build_parser,
-                    resolve_target)
+                    needs_multi_page_job, resolve_target)
 
 
 def opt(**over):
@@ -48,12 +49,14 @@ def test_quality_enum_bytes(name, val):
 
 
 def test_color_and_gray_keyword_bytes():
+    # P3b: 'gray' is not an IPP print-color-mode value (ET-2850 probe) —
+    # --gray must go out as process-monochrome, config 'mono' as monochrome
     out, _ = build_job_options({"color": "gray"}, {})
-    assert out == [expect(0x44, "print-color-mode", b"gray")]
+    assert out == [expect(0x44, "print-color-mode", b"process-monochrome")]
     out, _ = build_job_options({"color": "color"}, {})
     assert out == [expect(0x44, "print-color-mode", b"color")]
     out, _ = build_job_options({"color": "mono"}, {})
-    assert out == [expect(0x44, "print-color-mode", b"mono")]
+    assert out == [expect(0x44, "print-color-mode", b"monochrome")]
 
 
 def test_number_up_and_copies_int_bytes():
@@ -88,9 +91,22 @@ def test_sides_rejected_lists_supported_values():
 
 
 def test_color_mode_rejected_lists_supported():
+    # gating (and its message) speak the mapped IPP value being sent
     caps = {"print-color-mode-supported": ["color"]}
     out, errs = build_job_options({"color": "gray"}, caps)
-    assert out == [] and "gray" in errs[0] and "color" in errs[0]
+    assert out == [] and "process-monochrome" in errs[0] and "color" in errs[0]
+
+
+def test_gray_passes_real_et2850_caps():
+    # regression (P3b): the ET-2850 advertises [color, monochrome,
+    # auto-monochrome, process-monochrome, auto] — raw 'gray' gated itself
+    # out there; process-monochrome must pass and be what is sent
+    caps = {"print-color-mode-supported": ["color", "monochrome",
+                                           "auto-monochrome",
+                                           "process-monochrome", "auto"]}
+    out, errs = build_job_options({"color": "gray"}, caps)
+    assert errs == []
+    assert out == [expect(0x44, "print-color-mode", b"process-monochrome")]
 
 
 def test_quality_rejected_lists_supported():
@@ -139,6 +155,30 @@ def test_partial_caps_gate_only_listed_attrs():
     out, errs = build_job_options(opt(sides="two-sided-long-edge", quality="high"),
                                   caps)   # listed attr still enforced
     assert out and errs and "high" in errs[0]
+
+
+# ---------- multi-page job bundling decision (P3b) ----------
+
+@pytest.mark.parametrize("opts,want", [
+    ({"sides": "two-sided-long-edge"}, True),
+    ({"sides": "two-sided-short-edge"}, True),
+    ({"number_up": 2}, True),
+    ({"number_up": "4"}, True),        # config values may arrive as strings
+    ({"sides": "two-sided-long-edge", "number_up": 2}, True),
+    ({"sides": "simplex"}, False),
+    ({"number_up": 1}, False),
+    ({"number_up": None}, False),
+    ({"quality": "high"}, False),
+    ({"sides": "simplex", "number_up": 1, "color": "gray", "copies": 2}, False),
+    ({}, False),
+])
+def test_needs_multi_page_job_table(opts, want):
+    assert needs_multi_page_job(opts) is want
+
+
+def test_needs_multi_page_job_accepts_namespace():
+    assert needs_multi_page_job(
+        argparse.Namespace(sides="two-sided-long-edge", number_up=None)) is True
 
 
 def test_unknown_quality_value_is_clean_error():
