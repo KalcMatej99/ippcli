@@ -8,6 +8,7 @@ Examples:
   ippcli epson status                # with a [printers.epson] alias configured
   ippcli --host 192.168.68.64 status
   ippcli --via kalc-opicina --host 192.168.68.64 print doc.pdf --pages 1-3
+  ippcli epson print doc.pdf --sides two-sided-long-edge --gray --number-up 2
   ippcli --uri ipps://printer.local:631/ipp/print print a.pdf b.pwg
 
 Printer aliases (~/.config/ippcli.toml, or --config PATH / $IPPCLI_CONFIG):
@@ -37,6 +38,10 @@ Commands:
   add NAME --uri URI     append a printer alias to the config file
   discover               (planned) find printers via mDNS
   --pages SPEC           per file, e.g. 1,3,5-8 (default: all)
+  job options            --sides/--color/--gray/--quality/--number-up/--copies
+                         are sent as IPP attributes (sides, print-color-mode,
+                         print-quality, number-up, copies) and checked
+                         against the printer's advertised capabilities first.
 
 Quirks handled (learned from an Epson ET-2850): explicit IPP begin-group tag,
 document-format as mimeMediaType tag 0x49, status codes < 0x0100 are success,
@@ -56,6 +61,11 @@ JSTATE = {3: "pending", 4: "pending-held", 5: "processing", 6: "processing-stopp
 
 CMDS = ("status", "print", "printers", "add", "discover")
 _VALUE_FLAGS = ("--uri", "--host", "--port", "--path", "--via", "--config", "--printer")
+
+# print job options (P3): flag/config vocabularies -> IPP attribute values
+SIDES = ("simplex", "two-sided-long-edge", "two-sided-short-edge")
+COLOR_MODES = ("color", "gray", "mono")
+QUALITY = {"draft": 3, "normal": 4, "high": 5}   # print-quality enum values
 
 
 # ---------- printer alias config (~/.config/ippcli.toml, tomllib) ----------
@@ -106,17 +116,31 @@ def _patch_uri(uri, port=None, path=None):
 class Target:
     """Resolved per-invocation printer: connection (uri, via) + job defaults."""
 
-    def __init__(self, uri=None, via=None, dpi=None, format=None):
+    def __init__(self, uri=None, via=None, dpi=None, format=None, sides=None,
+                 color_mode=None, quality=None, number_up=None, copies=None):
         self.uri, self.via, self.dpi, self.format = uri, via, dpi, format
+        self.sides, self.color_mode, self.quality = sides, color_mode, quality
+        self.number_up, self.copies = number_up, copies
+
+
+def _alias_color(entry):
+    """color_mode from an alias entry: `color = true`, or a mode string."""
+    c = entry.get("color")
+    if c is True:
+        return "color"
+    if isinstance(c, str) and c in COLOR_MODES:
+        return c
+    return None
 
 
 def resolve_target(args, config):
     """Resolve the printer target for one invocation. Pure: no files, no net.
 
     Precedence: explicit CLI flag > alias entry > top-level config default
-    (for dpi/format). Printer selection: args.printer (--printer flag or a
-    bare leading positional), else the config's top-level `default` when no
-    --host/--uri was given, else plain v1 flag behavior.
+    (for dpi/format). Job options (sides/color/quality/number-up/copies)
+    follow flag > alias > none. Printer selection: args.printer (--printer
+    flag or a bare leading positional), else the config's top-level
+    `default` when no --host/--uri was given, else plain v1 flag behavior.
     """
     printers = config_printers(config)
     name = getattr(args, "printer", None)
@@ -141,12 +165,20 @@ def resolve_target(args, config):
     if not uri:
         sys.exit("give --host or --uri" if not name else
                  "printer '%s' has no uri (give --host/--uri or set uri in config)" % name)
+    # job options: flag > alias entry > none (v1 host/uri usage sees no alias)
     return Target(uri,
                   args.via or entry.get("via"),
                   getattr(args, "dpi", None) or entry.get("dpi")
                       or config.get("dpi") or 300,
                   getattr(args, "format", None) or entry.get("format")
-                      or config.get("format"))
+                      or config.get("format"),
+                  sides=getattr(args, "sides", None) or entry.get("sides"),
+                  color_mode=("color" if getattr(args, "color", False) else
+                              "gray" if getattr(args, "gray", False) else
+                              _alias_color(entry)),
+                  quality=getattr(args, "quality", None) or entry.get("quality"),
+                  number_up=getattr(args, "number_up", None) or entry.get("number-up"),
+                  copies=getattr(args, "copies", None) or entry.get("copies"))
 
 
 def scan_root(argv):
@@ -461,6 +493,121 @@ def pick_format(supported, want=None):
     return None
 
 
+# ---------- print job options -> IPP job attributes (capability-gated) -----
+
+def _opt(opts, key):
+    return opts.get(key) if isinstance(opts, dict) else getattr(opts, key, None)
+
+
+def _is_range_str(v):
+    """A rangeOfInteger as _parse surfaces it: 8 raw bytes decoded as text."""
+    return isinstance(v, str) and len(v) == 8 and all(ord(c) < 0x20 for c in v)
+
+
+def _cap_allows(values, want):
+    """Membership in a *-supported capability list. Accepts exact matches
+    (ints; numeric strings too), IPP rangeOfInteger records as they come
+    out of _parse, and plain 'lo-hi' text — firmwares vary."""
+    for v in values:
+        if v == want:
+            return True
+        if _is_range_str(v):
+            lo, hi = struct.unpack(">ii", v.encode("latin-1"))
+            if lo <= want <= hi:
+                return True
+        elif isinstance(v, str):
+            lo, sep, hi = v.partition("-")
+            try:
+                if sep and int(lo) <= want <= int(hi):
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _fmt_caps(values):
+    """Render a capability list for an error message (ranges as 'lo-hi')."""
+    out = []
+    for v in values:
+        if _is_range_str(v):
+            lo, hi = struct.unpack(">ii", v.encode("latin-1"))
+            out.append("%d-%d" % (lo, hi))
+        else:
+            out.append(str(v))
+    return ", ".join(out)
+
+
+def build_job_options(args_or_opts, caps):
+    """Map print options to IPP job attributes, gated by printer caps.
+
+    args_or_opts: dict or namespace with sides / color / quality /
+    number_up / copies (color already resolved to a COLOR_MODES value;
+    resolve_target does flag>alias precedence). caps: the attributes dict
+    from Get-Printer-Attributes. Returns (list of attribute bytes for
+    Print-Job's extra=, list of error strings) — on any error the bytes
+    list holds only attributes that passed, and callers must refuse the
+    job rather than half-apply options.
+
+    Gating rule: a *supported capability attribute that is ABSENT from the
+    response allows the option — small firmwares omit optional capability
+    attributes they do support, so absence is unknown, not unsupported,
+    and refusing there would break working printers. What the printer
+    does list is enforced strictly, errors naming the supported values.
+    """
+    caps = caps or {}
+    out, errs = [], []
+
+    sides = _opt(args_or_opts, "sides")
+    if sides:
+        sup = caps.get("sides-supported")
+        if sup is not None and sides not in sup:
+            errs.append("sides: %s not supported by this printer "
+                        "(supported: %s)" % (sides, _fmt_caps(sup)))
+        else:
+            out.append(_attr(T_KEYWORD, "sides", sides))
+
+    color = _opt(args_or_opts, "color")
+    if color:
+        if color not in COLOR_MODES:
+            errs.append("color mode '%s' unknown (use color|gray|mono)" % color)
+        else:
+            sup = caps.get("print-color-mode-supported")
+            if sup is not None and color not in sup:
+                errs.append("print-color-mode: %s not supported by this printer "
+                            "(supported: %s)" % (color, _fmt_caps(sup)))
+            else:
+                out.append(_attr(T_KEYWORD, "print-color-mode", color))
+
+    quality = _opt(args_or_opts, "quality")
+    if quality:
+        q = QUALITY.get(quality) if isinstance(quality, str) else None
+        if q is None:
+            errs.append("quality '%s' unknown (use draft|normal|high)" % quality)
+        else:
+            sup = caps.get("print-quality-supported")
+            if sup is not None and not _cap_allows(sup, q):
+                errs.append("print-quality: %s not supported by this printer "
+                            "(supported: %s)" % (quality, _fmt_caps(sup)))
+            else:
+                out.append(_attr(T_ENUM, "print-quality", q))
+
+    nup = _opt(args_or_opts, "number_up")
+    if nup:
+        nup = int(nup)
+        sup = caps.get("number-up-supported")
+        if sup is not None and not _cap_allows(sup, nup):
+            errs.append("number-up: %d not supported by this printer "
+                        "(supported: %s)" % (nup, _fmt_caps(sup)))
+        else:
+            out.append(_attr(T_INT, "number-up", nup))
+
+    copies = _opt(args_or_opts, "copies")
+    if copies:
+        out.append(_attr(T_INT, "copies", int(copies)))
+
+    return out, errs
+
+
 def cmd_status(prn, args):
     code, a = prn.printer_attrs()
     if code >= 0x0100:
@@ -480,12 +627,23 @@ def cmd_status(prn, args):
 
 
 def cmd_print(prn, args):
-    code, a = prn.printer_attrs(["document-format-supported", "printer-state", "printer-state-reasons"])
+    code, a = prn.printer_attrs(["document-format-supported", "printer-state",
+                                 "printer-state-reasons", "sides-supported",
+                                 "print-color-mode-supported",
+                                 "number-up-supported", "print-quality-supported"])
     if code >= 0x0100:
         sys.exit("printer error 0x%04x" % code)
     reasons = a.get("printer-state-reasons", [])
     if reasons and reasons != ["none"]:
         print("warning: printer-state-reasons: %s" % reasons, file=sys.stderr)
+    opts = dict(sides=args.sides, color=args.color_mode, quality=args.quality,
+                number_up=args.number_up, copies=args.copies)
+    extra, errs = build_job_options(opts, a)   # built once, used by every job
+    if errs:
+        sys.exit("unsupported print options: " + "; ".join(errs))
+    given = {k: v for k, v in opts.items() if v}
+    if given:
+        print("job options:      ", given, file=sys.stderr)
     fmt = pick_format(a.get("document-format-supported"), args.format)
     if not fmt:
         sys.exit("printer supports no format ippcli can produce: %s" % a.get("document-format-supported"))
@@ -513,7 +671,7 @@ def cmd_print(prn, args):
                 jobs.append((open(wp, "rb").read(), fmt, "%s p%d" % (os.path.basename(path), p)))
     fails = 0
     for data, dfmt, name in jobs:
-        jid, err = prn.send(data, dfmt, name)
+        jid, err = prn.send(data, dfmt, name, extra=extra)
         if err:
             print("FAIL %s: %s" % (name, err)); fails += 1; continue
         if jid == "-":
@@ -605,14 +763,19 @@ def _pdf_pages(path):
     return int(m[-1])
 
 
-def main():
-    argv = sys.argv[1:]
-    # config is needed before argparse to decide whether the first bare
-    # token is a printer alias (malformed TOML errors here, with its path).
-    pre, _ = scan_root(argv)
-    pre_cfg = load_config(config_path(pre.get("--config")))
-    printer, argv = pull_printer(argv, set(config_printers(pre_cfg)))
+def _pos_int(s):
+    """argparse type: integer >= 1 (for number-up, copies)."""
+    try:
+        n = int(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected an integer, got '%s'" % s)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be >= 1, got %d" % n)
+    return n
 
+
+def build_parser():
+    """Full ippcli parser (extracted so flag rules are testable offline)."""
     ap = argparse.ArgumentParser(prog="ippcli", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--uri"); ap.add_argument("--host"); ap.add_argument("--port", type=int, default=631)
@@ -637,6 +800,19 @@ def main():
     p.add_argument("--pages")
     p.add_argument("--format", help="force document-format (e.g. application/pdf, image/pwg-raster)")
     p.add_argument("--dpi", type=int, default=None, help="raster dpi (default: alias/config, else 300)")
+    p.add_argument("--sides", choices=SIDES,
+                   help="duplex mode, sent as IPP sides (default: printer's own)")
+    cg = p.add_mutually_exclusive_group()
+    cg.add_argument("--color", action="store_true",
+                    help="force color output (print-color-mode=color)")
+    cg.add_argument("--gray", action="store_true",
+                    help="force grayscale output (print-color-mode=gray)")
+    p.add_argument("--quality", choices=("draft", "normal", "high"),
+                   help="print-quality preset")
+    p.add_argument("--number-up", type=_pos_int, metavar="N",
+                   help="N page(s) per sheet (IPP number-up)")
+    p.add_argument("--copies", type=_pos_int, metavar="N",
+                   help="N copies of each job (IPP copies)")
     p.add_argument("--no-wait", action="store_true")
     p.add_argument("--job-timeout", type=int, default=180)
     sp("printers")
@@ -649,7 +825,18 @@ def main():
     a.add_argument("--dpi", type=int)
     a.add_argument("--format")
     sp("discover")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main():
+    argv = sys.argv[1:]
+    # config is needed before argparse to decide whether the first bare
+    # token is a printer alias (malformed TOML errors here, with its path).
+    pre, _ = scan_root(argv)
+    pre_cfg = load_config(config_path(pre.get("--config")))
+    printer, argv = pull_printer(argv, set(config_printers(pre_cfg)))
+
+    args = build_parser().parse_args(argv)
 
     if not getattr(args, "printer", None):
         args.printer = printer
@@ -667,6 +854,9 @@ def main():
 
     target = resolve_target(args, cfg)
     args.dpi, args.format = target.dpi, target.format
+    args.sides, args.color_mode = target.sides, target.color_mode
+    args.quality, args.number_up, args.copies = (target.quality,
+                                                 target.number_up, target.copies)
     prn = open_printer(target)
     if args.cmd == "status":
         cmd_status(prn, args)
