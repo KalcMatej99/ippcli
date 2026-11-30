@@ -64,6 +64,23 @@ STATE = {3: "idle", 4: "processing", 5: "processing", 6: "stopped"}
 JSTATE = {3: "pending", 4: "pending-held", 5: "processing", 6: "processing-stopped",
           7: "canceled", 8: "aborted", 9: "completed"}
 
+
+def job_outcome(state, timed_out, fetch_failed=False):
+    """Classify a job-poll result for cmd_print reporting (pure).
+
+    ok    -> completed (9)
+    fail  -> canceled (7) / aborted (8), or repeated attribute-fetch errors
+    pend  -> timeout while still queued/processing (3-6) or state unknown
+             (a parse gap); a slow job is success-with-followup, not failure.
+    """
+    if fetch_failed:
+        return "fail"
+    if state == 9:
+        return "ok"
+    if state in (7, 8):
+        return "fail"
+    return "pend"
+
 CMDS = ("status", "print", "printers", "add", "discover")
 _VALUE_FLAGS = ("--uri", "--host", "--port", "--path", "--via", "--config", "--printer")
 
@@ -415,16 +432,36 @@ class Printer:
         return (jid if jid is not None else "-"), None
 
     def wait(self, jid, timeout):
+        """Poll Get-Job-Attributes until the job reaches a terminal state
+        (canceled 7 / aborted 8 / completed 9) or the timeout expires.
+
+        Returns (state, reasons, outcome) where outcome is "ok" (completed),
+        "fail" (canceled/aborted, or repeated Get-Job-Attributes errors) or
+        "pend" (timeout while the job is still queued/processing, states
+        3-6). A firmware that omits job-state on some polls is tolerated:
+        those ticks are skipped and the last good state is kept, so a
+        slow-but-healthy job reports "pend" rather than a bogus failure.
+        """
         t0 = time.time()
-        last = None
+        last_st, last_reasons = None, []
+        fetch_fail = 0
         while time.time() - t0 < timeout:
             time.sleep(3)
             code, a = self.job_attrs(jid)
+            if code >= 0x0100:                 # server error on this poll
+                fetch_fail += 1
+                if fetch_fail >= 3:            # repeated: job is untrackable
+                    return (None, ["job-attribute-fetch-failed-0x%04x" % code],
+                            job_outcome(None, True, fetch_failed=True))
+                continue
+            fetch_fail = 0
             st = (a.get("job-state") or [None])[0]
-            last = a
-            if st is not None and st >= 7:
-                return st, a.get("job-state-reasons", [])
-        return None, (last or {}).get("job-state-reasons", ["timeout"])
+            last_st = st                       # None on parse gaps: keep polling
+            last_reasons = a.get("job-state-reasons", [])
+            if st is not None and st >= 7:     # terminal canceled/aborted/completed
+                return st, last_reasons, job_outcome(st, False)
+        # timeout: the job may still be queued/processing — not a failure.
+        return last_st, (last_reasons or ["timeout"]), job_outcome(last_st, True)
 
 
 def open_printer(target):
@@ -806,9 +843,15 @@ def cmd_print(prn, args):
             continue
         if args.no_wait:
             print("SENT job=%s %s" % (jid, name)); continue
-        st, reasons = prn.wait(jid, args.job_timeout)
-        if st == 9:
+        st, reasons, outcome = prn.wait(jid, args.job_timeout)
+        if outcome == "ok":
             print("OK   job=%s %s" % (jid, name))
+        elif outcome == "pend":
+            # timeout while still queued/processing: accepted and printing
+            # is success, surface it and let `ippcli status` follow it up.
+            print("PEND job=%s %s: still %s after %ds "
+                  "(use ippcli status / job %s to follow)"
+                  % (jid, name, JSTATE.get(st, "unknown"), args.job_timeout, jid))
         else:
             fails += 1
             print("FAIL job=%s %s: state=%s reasons=%s" % (jid, name, JSTATE.get(st, st), reasons))
@@ -965,7 +1008,10 @@ def build_parser():
     p.add_argument("--copies", type=_pos_int, metavar="N",
                    help="N copies of each job (IPP copies)")
     p.add_argument("--no-wait", action="store_true")
-    p.add_argument("--job-timeout", type=int, default=180)
+    p.add_argument("--job-timeout", type=int, default=300,
+                   help="seconds to wait for a job to reach a terminal state "
+                        "before reporting PEND (default 300; a duplex/raster "
+                        "job can need 60s+ incl. re-feed)")
     sp("printers")
     a = sp("add")
     a.add_argument("name")
