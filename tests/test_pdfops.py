@@ -94,22 +94,50 @@ def test_to_pwg_forces_srgb8_cups_colorspace(monkeypatch):
         os.unlink(pwg)
 
 
-# ---------- duplex raster-header patch (firmware trap #11) ----------
+# ---------- duplex raster generation (firmware trap #11) ----------
 
-def _fake_pwg_page(width=100, height=200, bpp=24):
-    import struct
-    h = bytearray(1796)
-    h[0:10] = b"PwgRaster\x00"
-    for off, v in ((372, width), (376, height), (384, 8), (388, bpp),
-                   (392, (bpp * width + 7) // 8), (400, 19), (420, 3)):
-        struct.pack_into(">i", h, off, v)
-    return bytes(h)   # ColorOrder@396, Duplex@272, LeadingEdge@308 stay 0
+def test_to_pwg_duplex_command_shape(monkeypatch):
+    # The recipe that works on Epson PPDS engines (== CUPS driverless,
+    # libcupsfilters): gs itself writes header Duplex/Tumble and rotates
+    # back-page pixels via cupsBackSideOrientation=Rotated.
+    calls = []
+
+    def fake_gs(cmd):
+        calls.append(list(cmd))
+        out = next(a for a in cmd if a.startswith("-sOutputFile="))[len("-sOutputFile="):]
+        with open(out, "wb") as f:
+            f.write(b"RaS2PwgRaster")            # magic check passes
+
+    monkeypatch.setattr(ippcli, "_gs", fake_gs)
+
+    def cmd_for(duplex):
+        calls.clear()
+        p = to_pwg("doc.pdf", 300, duplex)
+        os.unlink(p)
+        return calls[0]
+
+    base = cmd_for(None)
+    assert "-dDuplex" not in base and "-dTumble" not in base
+    assert "-scupsBackSideOrientation=Rotated" not in base
+    long_c = cmd_for("long")
+    assert "-dDuplex" in long_c and "-dTumble" not in long_c
+    assert "-scupsBackSideOrientation=Rotated" in long_c
+    short_c = cmd_for("short")
+    assert {"-dDuplex", "-dTumble", "-scupsBackSideOrientation=Rotated"} <= set(short_c)
 
 
-def _duplex_fields(data):
-    """(duplex, leading_edge) per validated page header, in order.
-    Duplex is int32 @+272; LeadingEdge is int32 @+308 (between them sit
-    HWResolution @276-283, e.g. 300 dpi — do not read them as one pair)."""
+def test_duplex_mode_mapping():
+    from ippcli import duplex_mode
+    assert duplex_mode("two-sided-long-edge") == "long"
+    assert duplex_mode("two-sided-short-edge") == "short"
+    assert duplex_mode("simplex") is None and duplex_mode(None) is None
+
+
+def _duplex_tumble_fields(data):
+    """(duplex, tumble, leading_edge) per validated page header, in order.
+    PWG 5102.4 Table 1: Duplex int32@+272, LeadingEdge@+308, Tumble@+368
+    (HWResolution@276 sits between Duplex and LeadingEdge — never read a
+    pair; and LeadingEdge must stay 0 for portrait sheets)."""
     import struct
     found, pos = [], 0
     while True:
@@ -119,6 +147,7 @@ def _duplex_fields(data):
         w, = struct.unpack_from(">i", data, h + 372)
         if 0 < w < 100000:
             found.append((struct.unpack_from(">i", data, h + 272)[0],
+                          struct.unpack_from(">i", data, h + 368)[0],
                           struct.unpack_from(">i", data, h + 308)[0]))
             pos = h + 1796
         else:
@@ -126,55 +155,25 @@ def _duplex_fields(data):
     return found
 
 
-def test_pwg_mark_duplex_patches_all_pages():
-    doc = b"RaS2" + _fake_pwg_page() + b"\x00\x01\x02" + _fake_pwg_page() + b"\x03"
-    patched, n = to_pwg_duplex(doc, long_edge=True)
-    assert n == 2
-    assert _duplex_fields(patched) == [(1, 1), (1, 1)]
-    assert _duplex_fields(doc) == [(0, 0), (0, 0)]      # input untouched
-
-
-def test_raster_for_send_mapping():
-    doc = b"RaS2" + _fake_pwg_page() + b"\x00" + _fake_pwg_page()
-    d, n = ippcli.raster_for_send(doc, None)
-    assert (d, n) == (doc, 0)
-    d, n = ippcli.raster_for_send(doc, "simplex")
-    assert (d, n) == (doc, 0)
-    d, n = ippcli.raster_for_send(doc, "two-sided-long-edge")
-    assert n == 2 and _duplex_fields(d) == [(1, 1), (1, 1)]
-    d, n = ippcli.raster_for_send(doc, "two-sided-short-edge")
-    assert n == 2 and _duplex_fields(d) == [(1, 0), (1, 0)]
-
-
-def test_pwg_mark_duplex_ignores_false_hit_in_row_data():
-    junk = b"PwgRaster\x00" + b"\xff" * (1796 - 10)     # Width=-1 -> reject
-    doc = b"RaS2" + _fake_pwg_page() + junk
-    patched, n = to_pwg_duplex(doc, long_edge=True)
-    assert n == 1
-    assert patched[4:4 + 1796].count(b"\x00") < 1796    # page 1 was patched
-    assert junk in patched                              # junk left intact
-
-
-def to_pwg_duplex(data, long_edge):
-    return ippcli.pwg_mark_duplex(data, long_edge)
-
-
 @pytest.mark.skipif(not shutil.which("gs"), reason="ghostscript not installed")
-def test_real_2page_raster_gets_duplex_headers(tmp_path):
+def test_real_duplex_headers_written_by_gs(tmp_path):
     ps = tmp_path / "two.ps"
     ps.write_text("%!PS\n/Times-Roman findfont 24 scalefont setfont\n"
                   "72 700 moveto (ONE) show showpage\n"
                   "72 700 moveto (TWO) show showpage\n")
     doc = tmp_path / "two.pdf"
     _gs(GS_HEADER + ["-sOutputFile=" + str(doc), str(ps)])
-    pwg = to_pwg(str(doc), 300)
-    try:
-        raw = open(pwg, "rb").read()
-        assert _duplex_fields(raw) == [(0, 0), (0, 0)]  # gs never sets duplex
-        patched, n = ippcli.raster_for_send(raw, "two-sided-long-edge")
-        assert n == 2 and _duplex_fields(patched) == [(1, 1), (1, 1)]
-    finally:
-        os.unlink(pwg)
+
+    def fields(duplex):
+        pwg = to_pwg(str(doc), 300, duplex)
+        try:
+            return _duplex_tumble_fields(open(pwg, "rb").read())
+        finally:
+            os.unlink(pwg)
+
+    assert fields(None) == [(0, 0, 0), (0, 0, 0)]           # simplex default
+    assert fields("long") == [(1, 0, 0), (1, 0, 0)]         # long-edge
+    assert fields("short") == [(1, 1, 0), (1, 1, 0)]        # short-edge tumbles
 
 
 @pytest.mark.skipif(not shutil.which("gs"), reason="ghostscript not installed")

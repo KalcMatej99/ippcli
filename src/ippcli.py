@@ -534,8 +534,25 @@ def merge_pages_pdf(pdf, pages):
     return out
 
 
-def to_pwg(single_pdf, dpi):
+def to_pwg(single_pdf, dpi, duplex=None):
+    """Rasterize (possibly multi-page) PDF to a PWG 5102.4 document.
+
+    duplex: None | "long" | "short" — firmware trap #11: raster firmwares
+    ignore the IPP sides attr and read duplex from the raster headers, and
+    this engine family (Epson PPDS, sheet-back=rotated) expects the BACK
+    page pixels physically rotated 180 deg. Do both in ONE gs call exactly
+    like the working CUPS driverless stack (libcupsfilters/ghostscript.c):
+    -dDuplex (header Duplex=1, all pages), -dTumble (header Tumble=1 for
+    short-edge), -scupsBackSideOrientation=Rotated (gs rotates even-page
+    bitmaps 180 deg). LeadingEdge is left 0 = short-edge-first feed, the
+    correct tray geometry for portrait paper (PWG 5102.4 §4.3.2.3).
+    """
     fd, out = tempfile.mkstemp(suffix=".pwg"); os.close(fd)
+    flags = []
+    if duplex in ("long", "short"):
+        flags = ["-dDuplex", "-scupsBackSideOrientation=Rotated"]
+        if duplex == "short":
+            flags.append("-dTumble")
     # Firmware trap #8: many printers (e.g. Epson ET-2850) advertise
     # pwg-raster-document-type-supported=[sgray_8, srgb_8] only, but gs's
     # pwgraster device defaults to 1-bit Black raster -> everything prints
@@ -543,8 +560,8 @@ def to_pwg(single_pdf, dpi):
     # 19 = CUPS_CSPACE_SRGB, 8 bits/color); gs >=10 with libcups >=2.4
     # honors these cups device params and emits spec-conformant 5102.4.
     _gs(["gs", "-q", "-dBATCH", "-dNOPAUSE", "-dSAFER", "-sDEVICE=pwgraster",
-         "-dcupsColorSpace=19", "-dcupsBitsPerColor=8",
-         "-r%d" % dpi, "-sOutputFile=" + out, single_pdf])
+         "-dcupsColorSpace=19", "-dcupsBitsPerColor=8"] + flags +
+        ["-r%d" % dpi, "-sOutputFile=" + out, single_pdf])
     with open(out, "rb") as f:
         magic = f.read(11)
     if magic != b"RaS2PwgRast":
@@ -554,49 +571,15 @@ def to_pwg(single_pdf, dpi):
 
 
 PWG_PAGE_HDR = 1796  # PWG 5102.4 Table 1 page-header size
-_DUPLEX_LONG, _DUPLEX_SHORT = 1, 0
 
 
-def pwg_mark_duplex(data, long_edge=True):
-    """Firmware trap #11: raster-only firmwares (Epson ET-2850 confirmed:
-    job 3 carried sides=two-sided-long-edge, answered successful-ok, printed
-    two simplex sheets) IGNORE the IPP `sides` attribute for raster jobs and
-    key duplex off the per-page raster header — gs always writes
-    Duplex=0/LeadingEdge=0 there. PWG 5102.4 Table 1: Duplex int32 BE at
-    header offset 272, LeadingEdge at 308 (0=ShortEdgeFirst, 1=LongEdgeFirst).
-    Patch every page header; locate via the "PwgRaster\\0" CString at offset 0
-    of each header (first sits right after the 4-byte RaS2 sync) validated by
-    sane Width/Height/BitsPerPixel/ColorOrder before touching anything.
-    Returns (patched bytes, pages_patched)."""
-    out = bytearray(data)
-    pos, n = 0, 0
-    while True:
-        h = out.find(b"PwgRaster\x00", pos)
-        if h < 0 or h + PWG_PAGE_HDR > len(out):
-            break
-        w, hgt = struct.unpack_from(">ii", out, h + 372)   # Width, Height
-        bpp, = struct.unpack_from(">i", out, h + 388)      # BitsPerPixel
-        co, = struct.unpack_from(">i", out, h + 396)       # ColorOrder
-        if 0 < w < 100000 and 0 < hgt < 100000 and bpp in (1, 8, 24, 32) and co == 0:
-            struct.pack_into(">i", out, h + 272, 1)  # Duplex
-            struct.pack_into(">i", out, h + 308,
-                             _DUPLEX_LONG if long_edge else _DUPLEX_SHORT)
-            n += 1
-            pos = h + PWG_PAGE_HDR
-        else:
-            pos = h + 1  # false hit inside compressed rows; keep scanning
-    return bytes(out), n
-
-
-def raster_for_send(data, sides):
-    """Raster bytes as they must go on the wire for `sides`: two-sided
-    requests additionally get the trap-#11 header patch. Returns
-    (bytes, pages_patched); non-duplex sides is a passthrough."""
+def duplex_mode(sides):
+    """CLI sides value -> to_pwg duplex mode (None | "long" | "short")."""
     if sides == "two-sided-long-edge":
-        return pwg_mark_duplex(data, True)
+        return "long"
     if sides == "two-sided-short-edge":
-        return pwg_mark_duplex(data, False)
-    return data, 0
+        return "short"
+    return None
 
 
 def to_jpeg(single_pdf, dpi):
@@ -693,6 +676,14 @@ def build_job_options(args_or_opts, caps):
                         "(supported: %s)" % (wire, _fmt_caps(sup)))
         else:
             out.append(_attr(T_KEYWORD, "sides", wire))
+            # Duplex re-feed needs the job's media to match the loaded
+            # paper (PWG 5102.4 §4.3.2.11 ties raster PageSize to media);
+            # echo the printer's own media-default so a mismatched PDF
+            # page size cannot make the re-feed stall (ET-2850 trap #11).
+            if wire.startswith("two-sided"):
+                md = (caps.get("media-default") or [""])[0]
+                if md:
+                    out.append(_attr(T_KEYWORD, "media", md))
 
     color = _opt(args_or_opts, "color")
     if color:
@@ -774,7 +765,8 @@ def cmd_print(prn, args):
     code, a = prn.printer_attrs(["document-format-supported", "printer-state",
                                  "printer-state-reasons", "sides-supported",
                                  "print-color-mode-supported",
-                                 "number-up-supported", "print-quality-supported"])
+                                 "number-up-supported", "print-quality-supported",
+                                 "media-default"])
     if code >= 0x0100:
         sys.exit("printer error 0x%04x" % code)
     reasons = a.get("printer-state-reasons", [])
@@ -800,8 +792,8 @@ def cmd_print(prn, args):
     for path in args.files:
         ext = os.path.splitext(path)[1].lower()
         if ext in (".pwg"):
-            data, _ = raster_for_send(open(path, "rb").read(), args.sides)
-            jobs.append((data, fmt if fmt == "image/pwg-raster" else "image/pwg-raster",
+            jobs.append((open(path, "rb").read(),
+                         fmt if fmt == "image/pwg-raster" else "image/pwg-raster",
                          os.path.basename(path)))
             continue
         if ext in (".jpg", ".jpeg"):
@@ -817,9 +809,8 @@ def cmd_print(prn, args):
             if fmt == "application/pdf":
                 jobs.append((open(mp, "rb").read(), fmt, name))
             else:
-                wp = to_pwg(mp, args.dpi); tmps.append(wp)  # one pwgraster run on page 1 -> magic present
-                data, _ = raster_for_send(open(wp, "rb").read(), args.sides)
-                jobs.append((data, fmt, name))
+                wp = to_pwg(mp, args.dpi, duplex_mode(args.sides)); tmps.append(wp)
+                jobs.append((open(wp, "rb").read(), fmt, name))
             continue
         for p in sel:
             sp = split_page_pdf(path, p); tmps.append(sp)
@@ -830,8 +821,7 @@ def cmd_print(prn, args):
                 jobs.append((open(jp, "rb").read(), fmt, "%s p%d" % (os.path.basename(path), p)))
             else:
                 wp = to_pwg(sp, args.dpi); tmps.append(wp)
-                data, _ = raster_for_send(open(wp, "rb").read(), args.sides)
-                jobs.append((data, fmt, "%s p%d" % (os.path.basename(path), p)))
+                jobs.append((open(wp, "rb").read(), fmt, "%s p%d" % (os.path.basename(path), p)))
     fails = 0
     for data, dfmt, name in jobs:
         jid, err = prn.send(data, dfmt, name, extra=extra)

@@ -40,6 +40,22 @@ def test_sides_keyword_bytes():
     assert out[0] == expect(0x44, "sides", b"two-sided-short-edge")
 
 
+def test_two_sided_echoes_media_default():
+    # Duplex re-feed needs media matched to the loaded paper; echo the
+    # printer's own media-default (ET-2850 stall: Letter raster vs A4 tray).
+    caps = {"sides-supported": ["one-sided", "two-sided-long-edge"],
+            "media-default": ["iso_a4_210x297mm"]}
+    out, errs = build_job_options({"sides": "two-sided-long-edge"}, caps)
+    assert errs == [] and [attr_name(b) for b in out] == ["sides", "media"]
+    assert out[1] == expect(0x44, "media", b"iso_a4_210x297mm")
+    # simplex never carries media echo; absent media-default stays silent
+    out, _ = build_job_options({"sides": "simplex"}, caps)
+    assert [attr_name(b) for b in out] == ["sides"]
+    out, _ = build_job_options({"sides": "two-sided-long-edge"},
+                               {"sides-supported": ["two-sided-long-edge"]})
+    assert [attr_name(b) for b in out] == ["sides"]
+
+
 def test_sides_simplex_maps_to_one_sided_wire():
     # CLI/CUPS word 'simplex' must go out as IPP 'one-sided': firmwares
     # advertise one-sided and would gate the raw word out (ET-2850 caps).
