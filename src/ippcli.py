@@ -5,17 +5,17 @@ Works with any IPP/IPPS printer reachable over the network. Speaks IPP
 (binary over HTTP POST, TLS optional) directly — no CUPS needed.
 
 Examples:
-  ippcli epson status                # with a [printers.epson] alias configured
-  ippcli --host 192.168.68.64 status
-  ippcli --via kalc-opicina --host 192.168.68.64 print doc.pdf --pages 1-3
-  ippcli epson print doc.pdf --sides two-sided-long-edge --gray --number-up 2
+  ippcli office status               # with a [printers.office] alias configured
+  ippcli --host printer.local status
+  ippcli --via user@bastion --host printer.local print doc.pdf --pages 1-3
+  ippcli office print doc.pdf --sides two-sided-long-edge --gray --number-up 2
   ippcli --uri ipps://printer.local:631/ipp/print print a.pdf b.pwg
 
 Printer aliases (~/.config/ippcli.toml, or --config PATH / $IPPCLI_CONFIG):
-  default = "epson"
-  [printers.epson]
-  uri = "ipps://192.168.68.64:631/ipp/print"
-  via = "kalc-opicina"        # optional: opens the SSH tunnel automatically
+  default = "office"
+  [printers.office]
+  uri = "ipps://printer.local:631/ipp/print"
+  via = "user@bastion"        # optional: opens the SSH tunnel automatically
   dpi = 300                   # optional print defaults (flags still win)
   format = "image/pwg-raster" # optional
 Manage them with `ippcli printers` (list) and `ippcli add NAME --uri ...`.
@@ -39,6 +39,7 @@ Commands:
   discover               find IPP/IPPS printers on the LAN via raw mDNS
                          multicast (stdlib only; --timeout SECS, default 2)
   --pages SPEC           per file, e.g. 1,3,5-8 (default: all)
+  --version              print the ippcli version and exit
   job options            --sides/--color/--gray/--quality/--number-up/--copies
                          are sent as IPP attributes (sides, print-color-mode,
                          print-quality, number-up, copies) and checked
@@ -51,13 +52,15 @@ multi-page jobs avoided unless the options need one (two-sided sides or
 Ghostscript's PWG-raster header bug for page>1 inputs (every page is split
 to a single-page PDF before rastering).
 """
-import argparse, atexit, os, socket, ssl, struct, subprocess, sys, tempfile, time
+import argparse, atexit, os, re, socket, ssl, struct, subprocess, sys, tempfile, time
 import tomllib, urllib.parse
 
 import mdns
 
+__version__ = "2.0.0"
+
 T_INT, T_ENUM, T_BOOL = 0x21, 0x23, 0x22
-T_NAME, T_KEYWORD, T_URI, T_TEXT = 0x42, 0x44, 0x45, 0x41
+T_NAME, T_KEYWORD, T_URI = 0x42, 0x44, 0x45
 T_CHARSET, T_LANG, T_MIME = 0x47, 0x48, 0x49
 OP_PRINT, OP_JOB_ATTRS, OP_PRN_ATTRS = 0x0002, 0x0009, 0x000B
 STATE = {3: "idle", 4: "processing", 5: "processing", 6: "stopped"}
@@ -570,9 +573,6 @@ def to_pwg(single_pdf, dpi, duplex=None):
     return out
 
 
-PWG_PAGE_HDR = 1796  # PWG 5102.4 Table 1 page-header size
-
-
 def duplex_mode(sides):
     """CLI sides value -> to_pwg duplex mode (None | "long" | "short")."""
     if sides == "two-sided-long-edge":
@@ -791,9 +791,8 @@ def cmd_print(prn, args):
     bundle = needs_multi_page_job(opts) and fmt != "image/jpeg"
     for path in args.files:
         ext = os.path.splitext(path)[1].lower()
-        if ext in (".pwg"):
-            jobs.append((open(path, "rb").read(),
-                         fmt if fmt == "image/pwg-raster" else "image/pwg-raster",
+        if ext == ".pwg":
+            jobs.append((open(path, "rb").read(), "image/pwg-raster",
                          os.path.basename(path)))
             continue
         if ext in (".jpg", ".jpeg"):
@@ -940,7 +939,6 @@ def _pdf_pages(path):
         pass
     out = subprocess.run(["gs", "-q", "-dBATCH", "-dNOPAUSE", "-dSAFER", "-sDEVICE=nullpage", path],
                          capture_output=True, text=True)
-    import re
     m = re.findall(r"Page[^\d]*(\d+)", out.stdout or "")
     if not m:
         raise RuntimeError("cannot count pages of %s (install pdfinfo)" % path)
@@ -1024,6 +1022,14 @@ def main():
     pre, _ = scan_root(argv)
     pre_cfg = load_config(config_path(pre.get("--config")))
     printer, argv = pull_printer(argv, set(config_printers(pre_cfg)))
+
+    # --version is a root flag accepted bare (`ippcli --version`) or right
+    # after a pulled printer alias (`ippcli epson --version`): rescan the
+    # remaining argv after pull_printer; flag values are consumed with
+    # their flag, so `--via --version` still reads --version as --via's value.
+    if "--version" in scan_root(argv)[0]:
+        print("ippcli %s" % __version__)
+        return
 
     args = build_parser().parse_args(argv)
 
